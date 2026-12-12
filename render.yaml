@@ -1,0 +1,35 @@
+services:
+  - type: web
+    name: carepath-api
+    runtime: python
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /api/health
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: carepath-db
+          property: connectionString
+      - key: CAREPATH_ENVIRONMENT
+        value: production
+      - key: CAREPATH_SECRET
+        generateValue: true
+      - key: CORS_ORIGINS
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: GROQ_MODEL
+        value: llama-3.3-70b-versatile
+      - key: CAREPATH_ADMIN_USERNAME
+        value: admin
+      - key: CAREPATH_ADMIN_NAME
+        value: CAREPATH Administrator
+      - key: CAREPATH_ADMIN_PASSWORD
+        sync: false
+      - key: CAREPATH_DEMO_STAFF_PASSWORD
+        sync: false
+
+databases:
+  - name: carepath-db
+    plan: free

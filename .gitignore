@@ -1,0 +1,51 @@
+# Environment files
+.env
+.env.*
+!.env.example
+!**/.env.example
+.env.local
+.env.*.local
+
+# Python virtual environments and caches
+.venv/
+venv/
+env/
+.pythonlibs/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.pyre/
+
+# Databases
+*.db
+*.sqlite
+*.sqlite3
+
+# Frontend dependencies and build output
+node_modules/
+dist/
+build/
+.vite/
+
+# Tests and coverage
+coverage/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+
+# Logs
+*.log
+logs/
+
+# IDE and editor files
+.vscode/
+.idea/
+*.sublime-project
+*.sublime-workspace
+
+# Operating system files
+.DS_Store
+Thumbs.db
