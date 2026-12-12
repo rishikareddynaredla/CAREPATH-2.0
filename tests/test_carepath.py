@@ -754,3 +754,80 @@ def test_postgresql_database_url_normalization_and_ddl_compilation():
     for col in ("priority", "priority_reason", "human_review_reason", "case_summary", "urgency_answers_json", "routing_metadata_json"):
         assert col in ddls["requests"]
     assert "selection_source" in ddls["assignments"]
+
+
+def test_bootstrap_credential_sync_and_username_normalization(client, monkeypatch):
+    from app.database import SessionLocal
+    from app.main import sync_bootstrap_accounts
+    from app.models import Administrator, Staff, Student, StudentRequest
+    from app.security import verify_password
+
+    headers = register_student(client)
+    req_res = client.post("/api/student/requests", headers=headers, json={
+        "student_name": "Test Student",
+        "student_id": "TEST2026",
+        "email": "test.student@example.edu",
+        "description": "Tuition support check before bootstrap sync.",
+        "contact_method": "email",
+    })
+    assert req_res.status_code == 201
+    existing_ref = req_res.json()["reference"]
+
+    db = SessionLocal()
+    try:
+        student_before = db.query(Student).filter_by(student_id="TEST2026").first()
+        student_hash_before = student_before.password_hash
+        req_count_before = db.query(StudentRequest).count()
+        staff_count_before = db.query(Staff).count()
+        admin_count_before = db.query(Administrator).count()
+
+        # 1. When CAREPATH_SYNC_BOOTSTRAP_PASSWORDS is disabled, changing env vars does NOT alter existing hashes
+        monkeypatch.delenv("CAREPATH_SYNC_BOOTSTRAP_PASSWORDS", raising=False)
+        monkeypatch.setenv("CAREPATH_ADMIN_PASSWORD", "NewAdminSyncPass!2026")
+        monkeypatch.setenv("CAREPATH_DEMO_STAFF_PASSWORD", "NewStaffSyncPass!2026")
+        sync_bootstrap_accounts(db)
+
+        assert client.post("/api/auth/admin/login", json={"username": "admin", "password": "NewAdminSyncPass!2026"}).status_code == 401
+        assert client.post("/api/auth/login", json={"username": "staff01", "password": "NewStaffSyncPass!2026"}).status_code == 401
+        assert client.post("/api/auth/admin/login", json={"username": "admin", "password": "Admin@Carepath2026"}).status_code == 200
+        assert client.post("/api/auth/login", json={"username": "staff01", "password": "Carepath@123"}).status_code == 200
+
+        # 2. When CAREPATH_SYNC_BOOTSTRAP_PASSWORDS=TRUE (case-insensitive), existing admin and staff01..staff08 sync
+        monkeypatch.setenv("CAREPATH_SYNC_BOOTSTRAP_PASSWORDS", "TRUE")
+        monkeypatch.setenv("CAREPATH_ADMIN_USERNAME", "  admin  ")
+        sync_bootstrap_accounts(db)
+
+        assert db.query(Administrator).count() == admin_count_before
+        assert db.query(Staff).count() == staff_count_before
+        assert client.post("/api/auth/admin/login", json={"username": "admin", "password": "Admin@Carepath2026"}).status_code == 401
+        assert client.post("/api/auth/login", json={"username": "staff01", "password": "Carepath@123"}).status_code == 401
+        assert client.post("/api/auth/admin/login", json={"username": "  ADMIN ", "password": "NewAdminSyncPass!2026"}).status_code == 200
+        for num in range(1, 9):
+            res = client.post("/api/auth/login", json={"username": f" STAFF{num:02d} ", "password": "NewStaffSyncPass!2026"})
+            assert res.status_code == 200
+
+        # 3. Student accounts and requests remain completely untouched
+        db.expire_all()
+        student_after = db.query(Student).filter_by(student_id="TEST2026").first()
+        assert student_after.password_hash == student_hash_before
+        assert db.query(StudentRequest).count() == req_count_before
+        assert db.query(StudentRequest).filter_by(reference=existing_ref).first() is not None
+
+        # 4. Missing bootstrap accounts are still seeded when sync flag is disabled
+        monkeypatch.setenv("CAREPATH_SYNC_BOOTSTRAP_PASSWORDS", "false")
+        missing_staff = db.query(Staff).filter_by(username="staff08").first()
+        db.delete(missing_staff)
+        db.commit()
+        sync_bootstrap_accounts(db)
+        reseeded = db.query(Staff).filter_by(username="staff08").first()
+        assert reseeded is not None
+        assert verify_password("NewStaffSyncPass!2026", reseeded.password_hash)
+
+        # Restore defaults inside isolated pytest DB for test independence
+        monkeypatch.setenv("CAREPATH_SYNC_BOOTSTRAP_PASSWORDS", "true")
+        monkeypatch.setenv("CAREPATH_ADMIN_USERNAME", "admin")
+        monkeypatch.setenv("CAREPATH_ADMIN_PASSWORD", "Admin@Carepath2026")
+        monkeypatch.setenv("CAREPATH_DEMO_STAFF_PASSWORD", "Carepath@123")
+        sync_bootstrap_accounts(db)
+    finally:
+        db.close()

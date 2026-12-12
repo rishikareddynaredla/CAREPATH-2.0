@@ -47,10 +47,7 @@ def ensure_additive_columns():
         if "selection_source" not in asgn_cols:
             conn.execute(text("ALTER TABLE assignments ADD COLUMN selection_source VARCHAR(32) NOT NULL DEFAULT 'ai_recommended'"))
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    Base.metadata.create_all(bind=engine)
-    ensure_additive_columns()
+def sync_bootstrap_accounts(db: Session):
     production_mode = is_production_environment()
     if production_mode:
         demo_staff_password = require_secure_environment_variable(
@@ -63,30 +60,60 @@ async def lifespan(app: FastAPI):
         demo_staff_password = os.getenv("CAREPATH_DEMO_STAFF_PASSWORD", "Carepath@123")
         admin_password = os.getenv("CAREPATH_ADMIN_PASSWORD", "Admin@Carepath2026")
 
+    sync_passwords = os.getenv("CAREPATH_SYNC_BOOTSTRAP_PASSWORDS", "").strip().lower() == "true"
+
+    for did, name in DEPARTMENTS:
+        if not db.get(Department, did):
+            db.add(Department(id=did, name=name))
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+
+    # Explicit demo accounts, one per department; change passwords before any shared deployment.
+    for did, name in DEPARTMENTS:
+        username = f"staff{did[-2:]}"
+        existing_staff = db.query(Staff).filter(func.lower(Staff.username) == username.lower()).first()
+        if not existing_staff:
+            db.add(
+                Staff(
+                    username=username,
+                    password_hash=hash_password(demo_staff_password),
+                    display_name=f"{name} Staff",
+                    department_id=did,
+                )
+            )
+        elif sync_passwords and not verify_password(demo_staff_password, existing_staff.password_hash):
+            existing_staff.password_hash = hash_password(demo_staff_password)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+
+    admin_user = (os.getenv("CAREPATH_ADMIN_USERNAME") or "admin").strip() or "admin"
+    existing_admin = db.query(Administrator).filter(func.lower(Administrator.username) == admin_user.lower()).first()
+    if not existing_admin:
+        db.add(
+            Administrator(
+                username=admin_user,
+                display_name=(os.getenv("CAREPATH_ADMIN_NAME") or "CAREPATH Administrator").strip() or "CAREPATH Administrator",
+                password_hash=hash_password(admin_password),
+            )
+        )
+    elif sync_passwords and not verify_password(admin_password, existing_admin.password_hash):
+        existing_admin.password_hash = hash_password(admin_password)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    Base.metadata.create_all(bind=engine)
+    ensure_additive_columns()
     with Session(engine) as db:
-        for did,name in DEPARTMENTS:
-            if not db.get(Department,did):
-                db.add(Department(id=did,name=name))
-        try:
-            db.commit()
-        except IntegrityError:
-            db.rollback()
-        # Explicit demo accounts, one per department; change passwords before any shared deployment.
-        for i,(did,name) in enumerate(DEPARTMENTS,1):
-            username=f"staff{did[-2:]}"
-            if not db.query(Staff).filter_by(username=username).first():
-                db.add(Staff(username=username,password_hash=hash_password(demo_staff_password),display_name=f"{name} Staff",department_id=did))
-        try:
-            db.commit()
-        except IntegrityError:
-            db.rollback()
-        admin_user = os.getenv("CAREPATH_ADMIN_USERNAME", "admin")
-        if not db.query(Administrator).filter_by(username=admin_user).first():
-            db.add(Administrator(username=admin_user, display_name=os.getenv("CAREPATH_ADMIN_NAME", "CAREPATH Administrator"), password_hash=hash_password(admin_password)))
-        try:
-            db.commit()
-        except IntegrityError:
-            db.rollback()
+        sync_bootstrap_accounts(db)
     yield
 
 app=FastAPI(title="CAREPATH API",version="0.3.0",lifespan=lifespan)
@@ -216,7 +243,8 @@ def student_me(student:Student=Depends(current_student)):
 
 @app.post("/api/auth/admin/login")
 def admin_login(payload:AdminLoginIn,db:Session=Depends(get_db)):
-    admin=db.query(Administrator).filter_by(username=payload.username,active=True).first()
+    username=payload.username.strip()
+    admin=db.query(Administrator).filter(func.lower(Administrator.username)==username.lower(),Administrator.active==True).first()
     if not admin or not verify_password(payload.password,admin.password_hash): raise HTTPException(401,"Incorrect administrator username or password")
     return {"access_token":issue_token("admin",admin.id),"token_type":"bearer","admin":{"id":admin.id,"name":admin.display_name,"username":admin.username}}
 
@@ -226,7 +254,8 @@ def admin_me(admin:Administrator=Depends(current_admin)):
 
 @app.post("/api/auth/login")
 def login(payload:LoginIn,db:Session=Depends(get_db)):
-    staff=db.query(Staff).filter_by(username=payload.username,active=True).first()
+    username=payload.username.strip()
+    staff=db.query(Staff).filter(func.lower(Staff.username)==username.lower(),Staff.active==True).first()
     if not staff or not verify_password(payload.password,staff.password_hash): raise HTTPException(401,"Incorrect username or password")
     department=db.get(Department,staff.department_id)
     return {"access_token":issue_token("staff", staff.id),"token_type":"bearer","staff":{"id":staff.id,"name":staff.display_name,"department_id":staff.department_id,"department_name":department.name if department else dict(DEPARTMENTS).get(staff.department_id)}}
@@ -724,8 +753,9 @@ def admin_staff(admin:Administrator=Depends(current_admin),db:Session=Depends(ge
 @app.post("/api/admin/staff",status_code=201)
 def admin_create_staff(payload:StaffCreateIn,admin:Administrator=Depends(current_admin),db:Session=Depends(get_db)):
     if not db.get(Department,payload.department_id): raise HTTPException(400,"Unknown department")
-    if db.query(Staff).filter_by(username=payload.username).first(): raise HTTPException(409,"Username already exists")
-    user=Staff(username=payload.username.strip(),display_name=payload.display_name.strip(),department_id=payload.department_id,password_hash=hash_password(payload.password))
+    uname=payload.username.strip()
+    if db.query(Staff).filter(func.lower(Staff.username)==uname.lower()).first(): raise HTTPException(409,"Username already exists")
+    user=Staff(username=uname,display_name=payload.display_name.strip(),department_id=payload.department_id,password_hash=hash_password(payload.password))
     db.add(user); db.commit(); db.refresh(user)
     return {"id":user.id,"username":user.username,"department_id":user.department_id}
 
