@@ -9,6 +9,7 @@ services:
     healthCheckPath: /api/health
     envVars:
       - key: DATABASE_URL
+        value: "3.12.11"
         fromDatabase:
           name: carepath-db
           property: connectionString
